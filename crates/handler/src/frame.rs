@@ -204,25 +204,42 @@ impl EthFrame<EthInterpreter> {
         let is_static = inputs.is_static;
         let gas_limit = inputs.gas_limit;
 
-        if let Some(result) = precompiles.run(ctx, &inputs).map_err(ERROR::from_string)? {
-            let mut logs = Vec::new();
-            if result.result.is_ok() {
-                // Preserve the reservoir on the result gas so it can be reimbursed.
-                // Precompiles don't use reservoir gas, but the first frame carries it.
-                ctx.journal_mut().checkpoint_commit();
-            } else {
-                // clone logs that precompile created, only possible with custom precompiles.
-                // checkpoint.log_i will be always correct.
-                logs = ctx.journal_mut().logs()[checkpoint.log_i..].to_vec();
-                ctx.journal_mut().checkpoint_revert(checkpoint);
+        // EIP-7702: a delegation designator is resolved before message execution
+        // and disables precompiles for the frame. `known_bytecode` already holds
+        // the delegate's code, so skipping dispatch runs B (or empty code when B
+        // is itself a precompile). The journal load is gated on `contains`, so
+        // ordinary contract calls pay only a precompile-set lookup; frame
+        // creators already loaded `bytecode_address` with code.
+        let skip_precompile = precompiles.contains(&inputs.bytecode_address)
+            && ctx
+                .journal_mut()
+                .load_account_with_code(inputs.bytecode_address)?
+                .info
+                .code
+                .as_ref()
+                .is_some_and(Bytecode::is_eip7702);
+
+        if !skip_precompile {
+            if let Some(result) = precompiles.run(ctx, &inputs).map_err(ERROR::from_string)? {
+                let mut logs = Vec::new();
+                if result.result.is_ok() {
+                    // Preserve the reservoir on the result gas so it can be reimbursed.
+                    // Precompiles don't use reservoir gas, but the first frame carries it.
+                    ctx.journal_mut().checkpoint_commit();
+                } else {
+                    // clone logs that precompile created, only possible with custom precompiles.
+                    // checkpoint.log_i will be always correct.
+                    logs = ctx.journal_mut().logs()[checkpoint.log_i..].to_vec();
+                    ctx.journal_mut().checkpoint_revert(checkpoint);
+                }
+                return Ok(ItemOrResult::Result(FrameResult::Call(CallOutcome {
+                    result,
+                    memory_offset: inputs.return_memory_offset.clone(),
+                    was_precompile_called: true,
+                    precompile_call_logs: logs,
+                    charged_new_account_state_gas,
+                })));
             }
-            return Ok(ItemOrResult::Result(FrameResult::Call(CallOutcome {
-                result,
-                memory_offset: inputs.return_memory_offset.clone(),
-                was_precompile_called: true,
-                precompile_call_logs: logs,
-                charged_new_account_state_gas,
-            })));
         }
 
         // Get bytecode and hash - either from known_bytecode or load from account
@@ -771,5 +788,260 @@ mod tests {
         assert_eq!(parent.reservoir(), 0);
         assert_eq!(parent.state_gas_spent(), 0);
         assert_eq!(parent.state_gas_spilled(), 0);
+    }
+}
+
+/// EIP-7702: a precompile address that holds a delegation designator must run the
+/// delegate's code, matching execution-specs (`disable_precompiles = True`).
+#[cfg(test)]
+mod eip7702_delegated_precompile {
+    use crate::{ExecuteEvm, MainBuilder, MainContext};
+    use bytecode::opcode;
+    use context::{Context, TxEnv};
+    use context_interface::result::ExecutionResult;
+    use database::InMemoryDB;
+    use primitives::{address, hardfork::SpecId, Address, Bytes, TxKind, U256};
+    use state::{AccountInfo, Bytecode};
+
+    /// Identity precompile (`0x04`), used as the delegated account A.
+    const PRECOMPILE_A: Address = address!("0x0000000000000000000000000000000000000004");
+    /// SHA-256 precompile (`0x02`), used as delegate B when B is itself a precompile.
+    const PRECOMPILE_B: Address = address!("0x0000000000000000000000000000000000000002");
+    /// Regular contract B that returns the single byte `0xAA`.
+    const DELEGATE: Address = address!("0x00000000000000000000000000000000000000bb");
+    const CALLER: Address = address!("0x0000000000000000000000000000000000000001");
+    const PROXY_CALL: Address = address!("0x00000000000000000000000000000000000000c1");
+    const PROXY_CALLCODE: Address = address!("0x00000000000000000000000000000000000000c2");
+    const PROXY_STATICCALL: Address = address!("0x00000000000000000000000000000000000000c3");
+    const PROXY_DELEGATECALL: Address = address!("0x00000000000000000000000000000000000000c4");
+
+    const CALL_INPUT: &[u8] = &[0x11, 0x22];
+    const DELEGATE_OUTPUT: &[u8] = &[0xAA];
+
+    /// Bytecode that returns `0xAA`. Distinct from the identity precompile, which
+    /// echoes its input.
+    fn delegate_code() -> Bytecode {
+        Bytecode::new_legacy(Bytes::from_static(&[
+            opcode::PUSH1,
+            0xAA,
+            opcode::PUSH1,
+            0x00,
+            opcode::MSTORE8,
+            opcode::PUSH1,
+            0x01,
+            opcode::PUSH1,
+            0x00,
+            opcode::RETURN,
+        ]))
+    }
+
+    /// Forwards this frame's calldata to `PRECOMPILE_A` with `call_opcode` and
+    /// returns whatever the callee returned.
+    fn proxy_code(call_opcode: u8) -> Bytecode {
+        let mut code = vec![
+            // Copy calldata to memory[0..calldatasize].
+            opcode::CALLDATASIZE,
+            opcode::PUSH1,
+            0x00,
+            opcode::PUSH1,
+            0x00,
+            opcode::CALLDATACOPY,
+            // retSize = 0, retOffset = 0, argsSize = calldatasize, argsOffset = 0
+            opcode::PUSH1,
+            0x00,
+            opcode::PUSH1,
+            0x00,
+            opcode::CALLDATASIZE,
+            opcode::PUSH1,
+            0x00,
+        ];
+        if matches!(call_opcode, opcode::CALL | opcode::CALLCODE) {
+            code.extend([opcode::PUSH1, 0x00]); // value
+        }
+        code.extend([
+            opcode::PUSH1,
+            0x04, // PRECOMPILE_A
+            opcode::GAS,
+            call_opcode,
+            opcode::POP,
+            opcode::RETURNDATASIZE,
+            opcode::PUSH1,
+            0x00,
+            opcode::PUSH1,
+            0x00,
+            opcode::RETURNDATACOPY,
+            opcode::RETURNDATASIZE,
+            opcode::PUSH1,
+            0x00,
+            opcode::RETURN,
+        ]);
+        Bytecode::new_legacy(Bytes::from(code))
+    }
+
+    fn funded_caller() -> AccountInfo {
+        AccountInfo {
+            balance: U256::from(10).pow(U256::from(18)),
+            ..Default::default()
+        }
+    }
+
+    fn prague_evm(db: InMemoryDB) -> crate::MainnetEvm<crate::MainnetContext<InMemoryDB>> {
+        Context::mainnet()
+            .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::PRAGUE))
+            .with_db(db)
+            .build_mainnet()
+    }
+
+    fn db_with_proxies() -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(CALLER, funded_caller());
+        db.insert_account_info(DELEGATE, AccountInfo::default().with_code(delegate_code()));
+        db.insert_account_info(
+            PROXY_CALL,
+            AccountInfo::default().with_code(proxy_code(opcode::CALL)),
+        );
+        db.insert_account_info(
+            PROXY_CALLCODE,
+            AccountInfo::default().with_code(proxy_code(opcode::CALLCODE)),
+        );
+        db.insert_account_info(
+            PROXY_STATICCALL,
+            AccountInfo::default().with_code(proxy_code(opcode::STATICCALL)),
+        );
+        db.insert_account_info(
+            PROXY_DELEGATECALL,
+            AccountInfo::default().with_code(proxy_code(opcode::DELEGATECALL)),
+        );
+        db
+    }
+
+    fn transact_output(
+        evm: &mut crate::MainnetEvm<crate::MainnetContext<InMemoryDB>>,
+        to: Address,
+    ) -> Bytes {
+        let result = evm
+            .transact(
+                TxEnv::builder()
+                    .caller(CALLER)
+                    .kind(TxKind::Call(to))
+                    .data(Bytes::from_static(CALL_INPUT))
+                    .gas_limit(200_000)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap()
+            .result;
+        match result {
+            ExecutionResult::Success { output, .. } => output.into_data(),
+            other => panic!("expected successful call, got {other:?}"),
+        }
+    }
+
+    fn delegated_db(delegate: Address) -> InMemoryDB {
+        let mut db = db_with_proxies();
+        db.insert_account_info(
+            PRECOMPILE_A,
+            AccountInfo::default().with_code(Bytecode::new_eip7702(delegate)),
+        );
+        db
+    }
+
+    #[test]
+    fn tx_to_delegated_precompile_runs_delegate_code() {
+        let mut evm = prague_evm(delegated_db(DELEGATE));
+        assert_eq!(
+            transact_output(&mut evm, PRECOMPILE_A),
+            Bytes::from_static(DELEGATE_OUTPUT),
+            "top-level tx to a delegated precompile must run B's code, not precompile A"
+        );
+    }
+
+    #[test]
+    fn call_to_delegated_precompile_runs_delegate_code() {
+        let mut evm = prague_evm(delegated_db(DELEGATE));
+        assert_eq!(
+            transact_output(&mut evm, PROXY_CALL),
+            Bytes::from_static(DELEGATE_OUTPUT),
+            "CALL to a delegated precompile must run B's code, not precompile A"
+        );
+    }
+
+    #[test]
+    fn callcode_to_delegated_precompile_runs_delegate_code() {
+        let mut evm = prague_evm(delegated_db(DELEGATE));
+        assert_eq!(
+            transact_output(&mut evm, PROXY_CALLCODE),
+            Bytes::from_static(DELEGATE_OUTPUT),
+            "CALLCODE to a delegated precompile must run B's code, not precompile A"
+        );
+    }
+
+    #[test]
+    fn staticcall_to_delegated_precompile_runs_delegate_code() {
+        let mut evm = prague_evm(delegated_db(DELEGATE));
+        assert_eq!(
+            transact_output(&mut evm, PROXY_STATICCALL),
+            Bytes::from_static(DELEGATE_OUTPUT),
+            "STATICCALL to a delegated precompile must run B's code, not precompile A"
+        );
+    }
+
+    #[test]
+    fn delegatecall_to_delegated_precompile_runs_delegate_code() {
+        let mut evm = prague_evm(delegated_db(DELEGATE));
+        assert_eq!(
+            transact_output(&mut evm, PROXY_DELEGATECALL),
+            Bytes::from_static(DELEGATE_OUTPUT),
+            "DELEGATECALL to a delegated precompile must run B's code, not precompile A"
+        );
+    }
+
+    #[test]
+    fn delegated_precompile_to_precompile_runs_empty_code() {
+        let mut evm = prague_evm(delegated_db(PRECOMPILE_B));
+        assert_eq!(
+            transact_output(&mut evm, PRECOMPILE_A),
+            Bytes::new(),
+            "tx to precompile A delegated to precompile B must run empty code"
+        );
+        assert_eq!(
+            transact_output(&mut evm, PROXY_CALL),
+            Bytes::new(),
+            "CALL to precompile A delegated to precompile B must run empty code"
+        );
+        assert_eq!(
+            transact_output(&mut evm, PROXY_CALLCODE),
+            Bytes::new(),
+            "CALLCODE to precompile A delegated to precompile B must run empty code"
+        );
+        assert_eq!(
+            transact_output(&mut evm, PROXY_STATICCALL),
+            Bytes::new(),
+            "STATICCALL to precompile A delegated to precompile B must run empty code"
+        );
+        assert_eq!(
+            transact_output(&mut evm, PROXY_DELEGATECALL),
+            Bytes::new(),
+            "DELEGATECALL to precompile A delegated to precompile B must run empty code"
+        );
+    }
+
+    #[test]
+    fn non_delegated_precompile_still_runs() {
+        let mut db = db_with_proxies();
+        // Identity has no code: a normal precompile call must still echo input.
+        let mut evm = prague_evm(db);
+        assert_eq!(
+            transact_output(&mut evm, PRECOMPILE_A),
+            Bytes::from_static(CALL_INPUT),
+            "non-delegated identity precompile must still echo input"
+        );
+        db = db_with_proxies();
+        let mut evm = prague_evm(db);
+        assert_eq!(
+            transact_output(&mut evm, PROXY_CALL),
+            Bytes::from_static(CALL_INPUT),
+            "CALL to a non-delegated identity precompile must still echo input"
+        );
     }
 }
